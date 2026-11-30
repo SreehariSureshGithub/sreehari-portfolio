@@ -66,6 +66,14 @@ How the server decides:
 - The links come only from fixed server config built from src/data/contact.ts. Model or user text can't change them.
 - The client shows only items with a known id and a link on its allowlist (wa.me, mailto:, tel:, linkedin.com, this site), and drops anything else.
 
+## Voice input
+A microphone button inside the input box, using the browser's Web Speech API. No audio reaches our server; the browser's own speech service converts it to text.
+- Shown only where the browser has the API (not Firefox).
+- Text appears in the box while the visitor speaks, after anything they had typed. It is never sent automatically.
+- Stops on: the mic button, typing, sending, closing the chat, about 8 seconds of silence, or the 500-character limit. If the browser ends the session on its own, it restarts once.
+- Language: the browser's, if it is an English variant; otherwise en-US.
+- Texts: VOICE_TEXT in src/lib/chat-copy.ts. The tooltip says the browser's speech service converts speech to text.
+
 ## Query understanding (router)
 Before retrieval, one small LLM call (CHAT_ROUTER_MODEL, default the fallback model) reads the last few turns as data and returns JSON:
 - intent: "sreehari" (about him, including vague questions, follow-ups and corrections), "assistant" (this chatbot as his project), "smalltalk" (only greetings, thanks, goodbyes and chit-chat), or "off_topic".

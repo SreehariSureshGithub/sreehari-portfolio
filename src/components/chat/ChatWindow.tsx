@@ -24,7 +24,7 @@ import {
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
-import { CHAT_TEXT, CHAT_UI } from "@/lib/chat-copy";
+import { CHAT_TEXT, CHAT_UI, VOICE_TEXT } from "@/lib/chat-copy";
 import { cn } from "@/lib/utils";
 import {
   ACTION_TEXT,
@@ -34,6 +34,8 @@ import {
 } from "./contact-actions";
 import { linkify, tidyAnswer } from "./linkify";
 import { useChat, type ChatMessage } from "./use-chat";
+import { useVoiceInput } from "./use-voice-input";
+import { VoiceButton } from "./VoiceButton";
 
 // Loaded lazily by ChatLauncher on first open (or when the browser is idle).
 
@@ -165,6 +167,8 @@ type Props = {
 export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props) {
   const { messages, status, busy, send, retry } = useChat();
   const [draft, setDraft] = useState("");
+  const voice = useVoiceInput(setDraft);
+  const { stop: stopVoice, reset: resetVoice } = voice;
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottom = useRef(true);
@@ -203,14 +207,24 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
-  }, [draft, open]);
+    // Text arriving by voice (not being edited by hand): keep the newest words in view.
+    if (voice.listening || document.activeElement !== el) el.scrollTop = el.scrollHeight;
+  }, [draft, open, voice.listening]);
+
+  // Closing the chat releases the microphone (this component stays mounted).
+  useEffect(() => {
+    if (!open) resetVoice();
+  }, [open, resetVoice]);
 
   const submit = useCallback(
     (text: string) => {
       stickToBottom.current = true;
-      if (send(text)) setDraft("");
+      if (send(text)) {
+        stopVoice();
+        setDraft("");
+      }
     },
-    [send],
+    [send, stopVoice],
   );
 
   const lastIsError = messages.at(-1)?.kind === "error";
@@ -317,7 +331,14 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
                 <Bubble
                   key={m.id}
                   message={m}
-                  onRetry={m.kind === "error" && lastIsError ? retry : undefined}
+                  onRetry={
+                    m.kind === "error" && lastIsError
+                      ? () => {
+                          stopVoice();
+                          retry();
+                        }
+                      : undefined
+                  }
                 />
               ))}
               {status === "waiting" && <TypingIndicator />}
@@ -332,7 +353,8 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
               if (canSend) submit(draft);
             }}
           >
-            <div className="flex items-end gap-2">
+            {/* One box: text, mic, send. The radius is half the one-line height. */}
+            <div className="flex items-end gap-1 rounded-[26px] border border-border bg-[var(--glass-bg)] p-1 shadow-sm focus-within:ring-1 focus-within:ring-primary/60">
               <label htmlFor="chat-input" className="sr-only">
                 Your question
               </label>
@@ -341,28 +363,47 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
                 ref={inputRef}
                 rows={1}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  // Editing by hand ends voice input, so speech never overwrites the edit.
+                  stopVoice();
+                  setDraft(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     if (canSend) submit(draft);
                   }
                 }}
-                placeholder="Ask about Sreehari…"
+                placeholder={voice.listening ? VOICE_TEXT.placeholder : "Ask about Sreehari…"}
                 aria-describedby="chat-counter chat-note"
                 aria-invalid={tooLong}
-                className="max-h-[140px] min-h-[44px] resize-none rounded-2xl border-border bg-[var(--glass-bg)] px-4 py-2.5 text-base focus-visible:ring-primary/60 md:text-sm"
+                className="max-h-[140px] min-h-[40px] min-w-0 flex-1 resize-none rounded-none border-0 py-2 pl-3 pr-1 text-base shadow-none focus-visible:ring-0 md:py-2.5 md:text-sm [&::-webkit-scrollbar-track]:bg-transparent"
               />
+              {voice.supported && (
+                <VoiceButton listening={voice.listening} onClick={() => voice.toggle(draft)} />
+              )}
               <Button
                 type="submit"
                 size="icon"
                 disabled={!canSend}
                 aria-label={busy ? "Waiting for the reply" : "Send message"}
-                className="h-11 w-11 shrink-0 rounded-full shadow-[var(--shadow-glow)]"
+                className="h-10 w-10 shrink-0 rounded-full shadow-[var(--shadow-glow)]"
               >
                 <ArrowUp className="!size-5" aria-hidden="true" />
               </Button>
             </div>
+            <p
+              role="status"
+              className={cn(
+                "px-1 text-xs text-muted-foreground",
+                voice.notice ? "mt-1.5" : "sr-only",
+              )}
+            >
+              {voice.notice}
+            </p>
+            <p aria-live="polite" className="sr-only">
+              {voice.announcement}
+            </p>
             <div className="mt-1.5 flex items-start justify-between gap-3 px-1 text-[0.7rem] text-muted-foreground">
               <p id="chat-note">{CHAT_UI.footerNote}</p>
               <p
