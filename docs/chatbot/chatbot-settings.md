@@ -66,13 +66,34 @@ How the server decides:
 - The links come only from fixed server config built from src/data/contact.ts. Model or user text can't change them.
 - The client shows only items with a known id and a link on its allowlist (wa.me, mailto:, tel:, linkedin.com, this site), and drops anything else.
 
-## Voice input
-A microphone button inside the input box, using the browser's Web Speech API. No audio reaches our server; the browser's own speech service converts it to text.
-- Shown only where the browser has the API (not Firefox).
-- Text appears in the box while the visitor speaks, after anything they had typed. It is never sent automatically.
-- Stops on: the mic button, typing, sending, closing the chat, about 8 seconds of silence, or the 500-character limit. If the browser ends the session on its own, it restarts once.
-- Language: the browser's, if it is an English variant; otherwise en-US.
-- Texts: VOICE_TEXT in src/lib/chat-copy.ts. The tooltip says the browser's speech service converts speech to text.
+## Voice input (rewritten 2026-11-30: Whisper first)
+A microphone button inside the input box. Accuracy (accents, names) matters more than live text, so Groq Whisper is the main engine. The text always lands in the input box for the visitor to review; it is never sent automatically.
+
+Engines (src/components/chat/voice-engine.ts):
+- "whisper" (default): getUserMedia (audio only, mono) + MediaRecorder (WebM/Opus, Ogg/Opus or Safari's MP4/AAC, 32 kbit/s). On finish, the recording is uploaded once to POST /api/transcribe, which calls Groq `whisper-large-v3-turbo` (language "en", response_format "json", temperature 0, a prompt of spelling hints: "Sreehari Suresh, YOLO, TensorRT, ONNX, LiDAR, ISMO Bio-Photonics, Campervan Factory, Deckup Nutrition, Dubai, RAG, OpenCV, PyTorch"; 15 s timeout).
+- "browser" (fallback): the browser's Web Speech API with live text, as before (stops after ~8 s of silence, restarts once if the browser ends it, English variant of the browser's language or en-US).
+- The browser engine is used only when getUserMedia or MediaRecorder (with a format the server accepts) is missing, or when /api/transcribe answered with a limit or service error earlier in this visit (remembered in sessionStorage). With neither engine, no mic is shown.
+
+Recording (whisper engine): the input box shows a cancel button (X), a live waveform from the microphone level (Web Audio AnalyserNode on the same stream; thin accent-coloured bars scrolling right to left; a static level meter with reduced motion), an elapsed timer and a finish button (check) in the send button's place. Escape cancels, Enter finishes. After finishing, "Transcribing…", then the text is appended to anything typed (with a space), the cursor goes to the end and the mic and send buttons return.
+- Stops by itself at 60 seconds and transcribes.
+- Nothing above a small level (RMS 0.02) during the whole recording: not uploaded, "I didn't hear anything…" instead. (Skipped if the audio meter isn't running, so a suspended AudioContext never blocks a real recording.)
+- Sending a message, closing the chat or unmounting cancels any recording or upload and stops the microphone tracks.
+- Screen readers hear "Recording", "Transcribing", "Done" (and "Stopped").
+
+/api/transcribe (src/server/voice/transcribe.server.ts):
+- POST only, the same origin allowlist as /api/chat, then the shared rate limiter (Upstash, in-memory fallback) with its own windows: per visitor 10/minute and 30/day; site-wide 300/day. Past a limit: 429 with "Voice input is busy. Tap the mic to try again." and Retry-After.
+- One audio body up to 1 MB; only the MIME types MediaRecorder produces (audio/webm or audio/ogg with Opus, audio/mp4 with AAC). Anything else: 400; larger: 413.
+- Groq failure, timeout or a missing key: 503 with the busy text.
+- Returns { text }: whitespace cleaned and capped so the input box never exceeds 500 characters with what was already typed (the client sends the typed length).
+- The audio and the transcript are never stored or logged. The log line has only the status, the audio duration (from the client), the Groq status and timings.
+- Cost: Whisper's free allowance is counted in audio seconds, separately from chat tokens: 7,200 s/hour and 28,800 s/day for this model, each request billed as at least 10 s. 300 recordings/day × 60 s at most = 18,000 s.
+
+Messages (one short line under the box, VOICE_TEXT in src/lib/chat-copy.ts):
+- Before the first permission prompt: "Allow microphone access to speak your question."
+- Microphone blocked: "Microphone access was blocked. You can still type your question."
+- Limit or Groq error: "Voice input is busy. Tap the mic to try again." (next tap uses the browser engine); with no browser engine: "Voice input isn't available right now. You can still type your question." and the mic goes away.
+- Tooltip: "Speak your question". The UI never mentions speech services.
+- Env overrides: VOICE_RATE_PER_IP_MINUTE, VOICE_RATE_PER_IP_DAY, VOICE_RATE_GLOBAL_DAY, VOICE_TIMEOUT_MS.
 
 ## Query understanding (router)
 Before retrieval, one small LLM call (CHAT_ROUTER_MODEL, default the fallback model) reads the last few turns as data and returns JSON:
@@ -173,4 +194,5 @@ How the code supports it:
 
 ## Logging
 - None: questions and answers are not stored. (Decided 2026-11-11.) Server logs keep only a request id, outcome, latency, provider and token counts — never message text, IP addresses or keys.
+- Voice input: recordings and transcripts are never stored or logged. /api/transcribe logs only status, audio duration and timings.
 - A failed router call also logs its HTTP status and the error body's code, type and message (shortened, anything key-like removed). Groq's JSON failure returns the text the model generated, which can repeat the visitor's words: of that, only the length and the shape are logged (letters become "a", digits "0").

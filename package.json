@@ -13,6 +13,7 @@
     "test:guard": "node scripts/test-guard.ts",
     "test:router": "node scripts/test-router.ts",
     "test:voice": "node scripts/test-voice.ts",
+    "test:transcribe": "node scripts/test-transcribe.ts",
     "eval": "node scripts/eval.ts",
     "measure:tokens": "node scripts/measure-tokens.ts",
     "preview": "vite preview",

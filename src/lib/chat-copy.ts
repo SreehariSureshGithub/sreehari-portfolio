@@ -26,19 +26,29 @@ export const CHAT_TEXT = {
   invalid: "Sorry, I couldn't read that message. Please try again with a shorter question.",
 } as const;
 
-/** Voice input (the browser's Web Speech API). */
+/** Voice input: recorded and transcribed by /api/transcribe, or the browser's Web Speech API. */
 export const VOICE_TEXT = {
   start: "Start voice input",
   stop: "Stop voice input",
-  tooltip: "Speak your question. Your browser's speech service converts it to text.",
+  tooltip: "Speak your question",
   placeholder: "Listening…",
   allow: "Allow microphone access to speak your question.",
+  cancelRecording: "Cancel recording",
+  finishRecording: "Finish recording",
+  transcribingLabel: "Transcribing…",
+  /** Screen reader announcements. */
   listening: "Listening",
+  recording: "Recording",
+  transcribing: "Transcribing",
+  done: "Done",
   stopped: "Stopped",
   blocked: "Microphone access was blocked. You can still type your question.",
   noMic: "No microphone was found. You can still type your question.",
   noSpeech: "I didn't hear anything. Tap the mic to try again, or type your question.",
-  network: "Voice input couldn't reach the speech service. You can still type your question.",
+  /** A limit or service error; the next tap uses the other engine. Also /api/transcribe's 429/503. */
+  busy: "Voice input is busy. Tap the mic to try again.",
+  /** No engine left to try. */
+  unavailable: "Voice input isn't available right now. You can still type your question.",
   failed: "Voice input didn't work. You can still type your question.",
   limit: "Voice input stopped at the 500-character limit.",
 } as const;

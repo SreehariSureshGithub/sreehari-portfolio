@@ -31,7 +31,7 @@ export function voiceErrorMessage(error: string): string {
   if (isRefusal(error)) return VOICE_TEXT.blocked;
   if (error === "audio-capture") return VOICE_TEXT.noMic;
   if (error === "no-speech") return VOICE_TEXT.noSpeech;
-  if (error === "network") return VOICE_TEXT.network;
+  if (error === "network") return VOICE_TEXT.unavailable;
   return VOICE_TEXT.failed;
 }
 

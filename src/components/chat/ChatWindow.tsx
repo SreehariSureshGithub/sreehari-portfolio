@@ -35,6 +35,7 @@ import {
 import { linkify, tidyAnswer } from "./linkify";
 import { useChat, type ChatMessage } from "./use-chat";
 import { useVoiceInput } from "./use-voice-input";
+import { RecordingBar } from "./RecordingBar";
 import { VoiceButton } from "./VoiceButton";
 
 // Loaded lazily by ChatLauncher on first open (or when the browser is idle).
@@ -169,6 +170,10 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
   const [draft, setDraft] = useState("");
   const voice = useVoiceInput(setDraft);
   const { stop: stopVoice, reset: resetVoice } = voice;
+  /** Browser engine: live text in the box. */
+  const listening = voice.mode === "listening";
+  /** Whisper engine: the recording bar or "Transcribing…" replaces the text box. */
+  const voiceBusy = voice.mode === "recording" || voice.mode === "transcribing";
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottom = useRef(true);
@@ -208,8 +213,18 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
     // Text arriving by voice (not being edited by hand): keep the newest words in view.
-    if (voice.listening || document.activeElement !== el) el.scrollTop = el.scrollHeight;
-  }, [draft, open, voice.listening]);
+    if (listening || document.activeElement !== el) el.scrollTop = el.scrollHeight;
+  }, [draft, open, listening, voiceBusy]);
+
+  // Back from recording: the text box returns with the cursor at the end of the text.
+  useEffect(() => {
+    if (!voice.returnTick) return;
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.scrollTop = el.scrollHeight;
+  }, [voice.returnTick]);
 
   // Closing the chat releases the microphone (this component stays mounted).
   useEffect(() => {
@@ -248,6 +263,13 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
           onCloseAutoFocus={(e) => {
             e.preventDefault();
             returnFocusRef.current?.focus();
+          }}
+          onEscapeKeyDown={(e) => {
+            // While recording, Escape cancels the recording instead of closing the chat.
+            if (voice.mode === "recording") {
+              e.preventDefault();
+              voice.cancelRecording();
+            }
           }}
           className={cn(
             "fixed inset-0 z-[120] flex h-[100dvh] w-full flex-col overflow-hidden border-border bg-background shadow-[var(--shadow-glow)] focus:outline-none",
@@ -353,8 +375,22 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
               if (canSend) submit(draft);
             }}
           >
-            {/* One box: text, mic, send. The radius is half the one-line height. */}
+            {/* One box: text, mic, send (or, while recording: cancel, waveform, finish).
+                The radius is half the one-line height. */}
             <div className="flex items-end gap-1 rounded-[26px] border border-border bg-[var(--glass-bg)] p-1 shadow-sm focus-within:ring-1 focus-within:ring-primary/60">
+              {voice.mode === "recording" && (
+                <RecordingBar
+                  level={voice.level}
+                  startedAt={voice.startedAt}
+                  onCancel={voice.cancelRecording}
+                  onFinish={voice.finishRecording}
+                />
+              )}
+              {voice.mode === "transcribing" && (
+                <p className="flex min-h-10 flex-1 items-center py-2 pl-3 text-base text-muted-foreground motion-safe:animate-pulse md:text-sm">
+                  {VOICE_TEXT.transcribingLabel}
+                </p>
+              )}
               <label htmlFor="chat-input" className="sr-only">
                 Your question
               </label>
@@ -374,23 +410,32 @@ export default function ChatWindow({ open, onOpenChange, returnFocusRef }: Props
                     if (canSend) submit(draft);
                   }
                 }}
-                placeholder={voice.listening ? VOICE_TEXT.placeholder : "Ask about Sreehari…"}
+                placeholder={listening ? VOICE_TEXT.placeholder : "Ask about Sreehari…"}
                 aria-describedby="chat-counter chat-note"
                 aria-invalid={tooLong}
-                className="max-h-[140px] min-h-[40px] min-w-0 flex-1 resize-none rounded-none border-0 py-2 pl-3 pr-1 text-base shadow-none focus-visible:ring-0 md:py-2.5 md:text-sm [&::-webkit-scrollbar-track]:bg-transparent"
+                className={cn(
+                  "max-h-[140px] min-h-[40px] min-w-0 flex-1 resize-none rounded-none border-0 py-2 pl-3 pr-1 text-base shadow-none focus-visible:ring-0 md:py-2.5 md:text-sm [&::-webkit-scrollbar-track]:bg-transparent",
+                  // Kept mounted (it holds the text to return to), just not shown.
+                  voiceBusy && "hidden",
+                )}
               />
-              {voice.supported && (
-                <VoiceButton listening={voice.listening} onClick={() => voice.toggle(draft)} />
+              {!voiceBusy && voice.engine && (
+                <VoiceButton
+                  listening={listening || voice.mode === "starting"}
+                  onClick={() => voice.toggle(draft)}
+                />
               )}
-              <Button
-                type="submit"
-                size="icon"
-                disabled={!canSend}
-                aria-label={busy ? "Waiting for the reply" : "Send message"}
-                className="h-10 w-10 shrink-0 rounded-full shadow-[var(--shadow-glow)]"
-              >
-                <ArrowUp className="!size-5" aria-hidden="true" />
-              </Button>
+              {!voiceBusy && (
+                <Button
+                  type="submit"
+                  size="icon"
+                  disabled={!canSend}
+                  aria-label={busy ? "Waiting for the reply" : "Send message"}
+                  className="h-10 w-10 shrink-0 rounded-full shadow-[var(--shadow-glow)]"
+                >
+                  <ArrowUp className="!size-5" aria-hidden="true" />
+                </Button>
+              )}
             </div>
             <p
               role="status"

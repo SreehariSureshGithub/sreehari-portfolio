@@ -1,9 +1,25 @@
-// Unit checks for voice input: transcript merging and the 500-character cap, language choice, and
-// the listening session (restart, silence, errors) against a fake speech recognizer.
+// Unit checks for voice input: transcript merging and the 500-character cap, language choice,
+// engine choice, the recording session (silence, 60-second stop, cancel, errors) against a fake
+// microphone, the upload's status handling, and the browser fallback session against a fake
+// speech recognizer.
 // Run: npm run test:voice
-// In-process: no browser, no server, no LLM calls. Exits with code 1 if any check fails.
+// In-process: no browser, no server, no Groq calls. Exits with code 1 if any check fails.
 
 import { mergeTranscript, speechLang } from "../src/components/chat/voice-transcript.ts";
+import {
+  chooseEngine,
+  isWhisperOff,
+  markWhisperOff,
+  pickRecordingType,
+  requestTranscript,
+} from "../src/components/chat/voice-engine.ts";
+import {
+  startRecording,
+  type RecorderLike,
+  type RecordingResult,
+  type StreamLike,
+} from "../src/components/chat/voice-recorder.ts";
+import { isAcceptedAudioType } from "../src/lib/voice-audio.ts";
 import {
   startVoiceSession,
   voiceErrorMessage,
@@ -92,7 +108,7 @@ check("permission denied", voiceErrorMessage("not-allowed"), VOICE_TEXT.blocked)
 check("service not allowed", voiceErrorMessage("service-not-allowed"), VOICE_TEXT.blocked);
 check("no microphone", voiceErrorMessage("audio-capture"), VOICE_TEXT.noMic);
 check("no speech", voiceErrorMessage("no-speech"), VOICE_TEXT.noSpeech);
-check("network", voiceErrorMessage("network"), VOICE_TEXT.network);
+check("network", voiceErrorMessage("network"), VOICE_TEXT.unavailable);
 check("unknown error", voiceErrorMessage("language-not-supported"), VOICE_TEXT.failed);
 
 // ----------------------------------------------------------------------------- session --
@@ -285,6 +301,403 @@ function open(typed = "", maxChars = 500) {
   rec().onaudiostart?.();
   await wait(SILENCE * 0.6);
   check("a restart does not extend the silence window", log.ends.length, 1);
+}
+
+// ------------------------------------------------------------------------ engine choice --
+
+check(
+  "recorder available: whisper",
+  chooseEngine({ recorder: true, speech: true }, false),
+  "whisper",
+);
+check(
+  "whisper without speech API",
+  chooseEngine({ recorder: true, speech: false }, false),
+  "whisper",
+);
+check("no recorder: browser", chooseEngine({ recorder: false, speech: true }, false), "browser");
+check(
+  "whisper failed earlier: browser",
+  chooseEngine({ recorder: true, speech: true }, true),
+  "browser",
+);
+check(
+  "whisper failed, no speech API: none",
+  chooseEngine({ recorder: true, speech: false }, true),
+  null,
+);
+check("nothing available: none", chooseEngine({ recorder: false, speech: false }, false), null);
+
+check(
+  "recording type: webm/opus first",
+  pickRecordingType(() => true),
+  "audio/webm;codecs=opus",
+);
+check(
+  "recording type: Safari's mp4",
+  pickRecordingType((t) => t.startsWith("audio/mp4")),
+  "audio/mp4",
+);
+check(
+  "recording type: none we accept",
+  pickRecordingType((t) => t === "audio/wav"),
+  null,
+);
+for (const t of [
+  "audio/webm;codecs=opus",
+  "audio/ogg; codecs=opus",
+  "audio/mp4",
+  "audio/mp4;codecs=mp4a.40.2",
+  "audio/webm",
+]) {
+  check(`accepted type ${t}`, isAcceptedAudioType(t), true);
+}
+for (const t of [
+  "audio/wav",
+  "audio/webm;codecs=vp8",
+  "video/webm",
+  "text/plain",
+  "",
+  "audio/mpeg",
+]) {
+  check(`rejected type ${JSON.stringify(t)}`, isAcceptedAudioType(t), false);
+}
+
+{
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+  check(
+    "whisper on by default",
+    isWhisperOff(() => storage),
+    false,
+  );
+  markWhisperOff(() => storage);
+  check(
+    "whisper off after a failure this visit",
+    isWhisperOff(() => storage),
+    true,
+  );
+  const broken = () => {
+    throw new Error("blocked");
+  };
+  check("blocked storage reads as on", isWhisperOff(broken), false);
+  let threw = false;
+  try {
+    markWhisperOff(broken);
+  } catch {
+    threw = true;
+  }
+  check("blocked storage never throws", threw, false);
+}
+
+// ------------------------------------------------------------------------------ upload --
+
+{
+  const calls: { url: string; init: RequestInit }[] = [];
+  const respond = (status: number, body: unknown) => async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify(body), { status });
+  };
+  const blob = new Blob([new Uint8Array(10)], { type: "audio/webm;codecs=opus" });
+  const signal = new AbortController().signal;
+  check(
+    "upload: text",
+    await requestTranscript(respond(200, { text: "  hello " }), blob, 3200, 12, signal),
+    { ok: true, text: "hello" },
+  );
+  const sent = calls[0]!;
+  const headers = new Headers(sent.init.headers);
+  check(
+    "upload: one POST of the raw audio with its type",
+    [sent.url, sent.init.method, sent.init.body === blob, headers.get("content-type")],
+    ["/api/transcribe", "POST", true, "audio/webm;codecs=opus"],
+  );
+  check(
+    "upload: duration and typed length",
+    [headers.get("x-audio-ms"), headers.get("x-typed-length")],
+    ["3200", "12"],
+  );
+  for (const status of [429, 500, 502, 503, 504]) {
+    check(
+      `upload: ${status} is busy`,
+      await requestTranscript(respond(status, { error: "x" }), blob, 1, 0, signal),
+      { ok: false, reason: "busy" },
+    );
+  }
+  for (const status of [400, 403, 413]) {
+    check(
+      `upload: ${status} failed`,
+      await requestTranscript(respond(status, { error: "x" }), blob, 1, 0, signal),
+      { ok: false, reason: "failed" },
+    );
+  }
+  check(
+    "upload: network failure is busy",
+    await requestTranscript(
+      async () => {
+        throw new TypeError("offline");
+      },
+      blob,
+      1,
+      0,
+      signal,
+    ),
+    { ok: false, reason: "busy" },
+  );
+  check(
+    "upload: bad JSON is busy",
+    await requestTranscript(
+      async () => new Response("<html>", { status: 200 }),
+      blob,
+      1,
+      0,
+      signal,
+    ),
+    { ok: false, reason: "busy" },
+  );
+  const aborted = new AbortController();
+  aborted.abort();
+  check(
+    "upload: aborted",
+    await requestTranscript(
+      async () => {
+        throw new DOMException("aborted", "AbortError");
+      },
+      blob,
+      1,
+      0,
+      aborted.signal,
+    ),
+    { ok: false, reason: "aborted" },
+  );
+}
+
+// --------------------------------------------------------------------------- recording --
+
+class FakeStream implements StreamLike {
+  tracks = [
+    {
+      stopped: false,
+      stop() {
+        this.stopped = true;
+      },
+    },
+  ];
+  getTracks() {
+    return this.tracks;
+  }
+  get live() {
+    return this.tracks.some((t) => !t.stopped);
+  }
+}
+
+class FakeRecorder implements RecorderLike {
+  mimeType = "audio/webm;codecs=opus";
+  state = "inactive";
+  ondataavailable: RecorderLike["ondataavailable"] = null;
+  onstop: RecorderLike["onstop"] = null;
+  onerror: RecorderLike["onerror"] = null;
+  start() {
+    this.state = "recording";
+  }
+  stop() {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    // Like a real MediaRecorder: the data and stop events arrive asynchronously.
+    setTimeout(() => {
+      this.ondataavailable?.({ data: new Blob([new Uint8Array(64)], { type: this.mimeType }) });
+      this.onstop?.();
+    }, 0);
+  }
+}
+
+type Mic = {
+  stream: FakeStream;
+  recorder: FakeRecorder;
+  level: number;
+  reliable: boolean;
+  closed: boolean;
+  grant: () => void;
+  deny: (name: string) => void;
+};
+
+function record(maxMs = 60_000) {
+  let grant!: (s: StreamLike) => void;
+  let deny!: (e: unknown) => void;
+  const mic: Mic = {
+    stream: new FakeStream(),
+    recorder: new FakeRecorder(),
+    level: 0,
+    reliable: true,
+    closed: false,
+    grant: () => grant(mic.stream),
+    deny: (name) => deny(new DOMException("no", name)),
+  };
+  const log = { started: 0, ends: [] as RecordingResult[] };
+  const session = startRecording(
+    {
+      getUserMedia: () =>
+        new Promise<StreamLike>((resolve, reject) => {
+          grant = resolve;
+          deny = reject;
+        }),
+      createRecorder: () => mic.recorder,
+      createMeter: () => ({
+        level: () => mic.level,
+        reliable: () => mic.reliable,
+        close: () => {
+          mic.closed = true;
+        },
+      }),
+    },
+    {
+      maxMs,
+      sampleMs: 5,
+      threshold: 0.02,
+      onStart: () => log.started++,
+      onEnd: (result) => log.ends.push(result),
+    },
+  );
+  return { mic, log, session };
+}
+const tick = () => wait(0);
+const kinds = (ends: RecordingResult[]) =>
+  ends.map((e) => (e.kind === "error" ? `error:${e.message}` : e.kind));
+
+{
+  const { mic, log } = record();
+  check("before permission: not started", log.started, 0);
+  mic.grant();
+  await tick();
+  check(
+    "permission granted: recording",
+    [log.started, mic.recorder.state, mic.stream.live],
+    [1, "recording", true],
+  );
+}
+{
+  const { mic, log, session } = record();
+  mic.grant();
+  await tick();
+  mic.level = 0.2;
+  await wait(20);
+  mic.level = 0;
+  session.finish();
+  await wait(10);
+  const end = log.ends[0];
+  check("speech: one audio result", kinds(log.ends), ["audio"]);
+  check(
+    "speech: the recording's type, microphone released",
+    [end?.kind === "audio" ? end.blob.type : "", mic.stream.live, mic.closed],
+    ["audio/webm;codecs=opus", false, true],
+  );
+}
+{
+  const { mic, log, session } = record();
+  mic.grant();
+  await tick();
+  mic.level = 0.01;
+  await wait(20);
+  session.finish();
+  await wait(10);
+  check("silence: no upload", kinds(log.ends), ["silent"]);
+  check("silence: microphone released", mic.stream.live, false);
+}
+{
+  const { mic, log, session } = record();
+  mic.grant();
+  await tick();
+  mic.reliable = false;
+  await wait(20);
+  session.finish();
+  await wait(10);
+  check("meter not running (e.g. suspended audio): no silence verdict", kinds(log.ends), ["audio"]);
+}
+{
+  const { mic, log } = record(40);
+  mic.grant();
+  await tick();
+  mic.level = 0.3;
+  await wait(15);
+  check(
+    "before the limit: still recording",
+    [log.ends.length, mic.recorder.state],
+    [0, "recording"],
+  );
+  await wait(60);
+  check("time limit: stops by itself and transcribes", kinds(log.ends), ["audio"]);
+  check("time limit: microphone released", mic.stream.live, false);
+}
+{
+  const { mic, log, session } = record();
+  mic.grant();
+  await tick();
+  mic.level = 0.3;
+  await wait(20);
+  session.cancel();
+  await wait(10);
+  check("cancel: nothing reported, nothing uploaded", log.ends, []);
+  check(
+    "cancel: recorder stopped, microphone released",
+    [mic.recorder.state, mic.stream.live, mic.closed],
+    ["inactive", false, true],
+  );
+  session.finish();
+  await wait(10);
+  check("finish after cancel does nothing", log.ends, []);
+}
+{
+  const { mic, log, session } = record();
+  session.cancel();
+  mic.grant();
+  await tick();
+  check(
+    "cancel before permission: microphone released on arrival, never starts",
+    [mic.stream.live, log.started, log.ends],
+    [false, 0, []],
+  );
+}
+for (const [name, message] of [
+  ["NotAllowedError", VOICE_TEXT.blocked],
+  ["SecurityError", VOICE_TEXT.blocked],
+  ["NotFoundError", VOICE_TEXT.noMic],
+  ["NotReadableError", VOICE_TEXT.failed],
+] as const) {
+  const { mic, log } = record();
+  mic.deny(name);
+  await tick();
+  check(`microphone ${name}`, kinds(log.ends), [`error:${message}`]);
+}
+{
+  const { mic, log } = record();
+  mic.recorder.start = () => {
+    throw new Error("no");
+  };
+  mic.grant();
+  await tick();
+  check(
+    "recorder that can't start: reported, microphone released",
+    [kinds(log.ends), mic.stream.live],
+    [[`error:${VOICE_TEXT.failed}`], false],
+  );
+}
+{
+  const { mic, log, session } = record();
+  mic.grant();
+  await tick();
+  mic.level = 0.5;
+  await wait(10);
+  check("level is readable for the waveform", session.level(), 0.5);
+  mic.recorder.onerror?.();
+  await tick();
+  check(
+    "recorder error: reported once, microphone released",
+    [kinds(log.ends), mic.stream.live],
+    [[`error:${VOICE_TEXT.failed}`], false],
+  );
 }
 
 console.log(`\n${count - failures.length}/${count} passed`);
