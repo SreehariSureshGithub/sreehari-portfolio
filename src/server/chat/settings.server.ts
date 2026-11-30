@@ -86,4 +86,14 @@ export const LIMITS = {
   maxAnswerTokens: intFromEnv("CHAT_MAX_ANSWER_TOKENS", 240),
   temperature: 0.2,
   providerTimeoutMs: intFromEnv("CHAT_PROVIDER_TIMEOUT_MS", 15_000),
+  /**
+   * Voice input (/api/transcribe, Groq whisper-large-v3-turbo). Its own windows: transcriptions
+   * never use the chat budgets. Whisper's free allowance is counted in audio seconds, separately
+   * from chat tokens. 300 recordings × 60 s at most = 18,000 s/day; Groq's free plan allows
+   * 28,800 s/day and 7,200 s/hour for this model.
+   */
+  voicePerIpPerMinute: intFromEnv("VOICE_RATE_PER_IP_MINUTE", 10),
+  voicePerIpPerDay: intFromEnv("VOICE_RATE_PER_IP_DAY", 30),
+  voiceGlobalPerDay: intFromEnv("VOICE_RATE_GLOBAL_DAY", 300),
+  voiceTimeoutMs: intFromEnv("VOICE_TIMEOUT_MS", 15_000),
 } as const;

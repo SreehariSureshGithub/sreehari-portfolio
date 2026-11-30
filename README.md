@@ -55,8 +55,9 @@ flowchart TD
     B -.->|"GET /api/warm on hover/focus/open<br/>(loads the embedding model, no LLM)"| V
 ```
 
-The browser only ever talks to `/api/chat`. Every model call, embedding and rate-limit check
-happens on the server, and no key is ever sent to the client.
+The browser only ever talks to `/api/chat` (and `/api/transcribe` for voice input). Every
+model call, transcription, embedding and rate-limit check happens on the server, and no key is
+ever sent to the client.
 
 ## Tech stack
 
@@ -163,6 +164,10 @@ happens on the server, and no key is ever sent to the client.
   and the router shares the first fallback model's budget. The arithmetic is in
   `docs/chatbot/chatbot-settings.md` (Limits). Past the router cap, the gate decides, so nobody gets an error. Each limit has its
   own friendly 429 message, and all values can be changed with env vars.
+- **Voice input:** recorded in the browser and uploaded once to `/api/transcribe` (Groq
+  `whisper-large-v3-turbo`), with the browser's Web Speech API as the fallback. Same origin
+  check; its own limits of 10/min and 30/day per visitor and 300/day site-wide; 1 MB and
+  audio types MediaRecorder produces only. Audio and transcripts are never stored or logged.
 - **Secrets:** server-only env vars, none prefixed `VITE_`. After builds I search the client
   output for key prefixes and the prompt text.
 - **Privacy:** questions and answers are not stored. Server logs keep only a request id,
@@ -254,6 +259,7 @@ The function runs in **fra1 (Frankfurt)**, next to the Upstash database (eu-cent
 | Tokens per chat request | **~1,750** for an ordinary answer and **~2,200** for a hiring answer (measured 2026-11-15 from server logs; ~2,500 and ~3,150 before the prompt rewrite). About 1,024 prompt tokens come from Groq's prompt cache when requests are a few seconds apart; rarely otherwise. A router call is ~800. The first version of the assistant used ~910 per request. |
 | Throughput | **~8 answers/minute per model** (tokens-per-minute limit) and **~200 answers/day per model** (tokens-per-day limit). Chip answers, cached answers and refusals don't use Groq at all. |
 | Groq latency | ~0.75 s on average for both models |
+| Voice input (`/api/transcribe`) | **10/min and 30/day per visitor, 300/day site-wide**; recordings up to 60 s and 1 MB. Whisper's free allowance is 28,800 audio seconds/day (each request billed as at least 10 s), so 300 × 60 s = 18,000 s fits. A 6.6 s question took **236 ms** at Groq (1.07 s for the whole request, locally). |
 | AI answer, measured in a browser in Dubai (fra1) | **~1.0 s to first text**, ~1.27 s total (streamed). On iad1 it was 1.25 s / 1.54 s. |
 | Answers without an LLM call (fra1, browser in Dubai) | off-topic refusal **0.34 s**; cached answers 0.36–0.45 s |
 

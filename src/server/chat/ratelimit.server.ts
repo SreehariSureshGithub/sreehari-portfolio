@@ -45,6 +45,9 @@ type Windows = {
   global: Window;
   router: Window;
   warm: Window;
+  voiceMinute: Window;
+  voiceDay: Window;
+  voiceGlobal: Window;
 };
 
 /** Keys are separated per environment so local/preview testing never eats production quota. */
@@ -70,6 +73,9 @@ function upstashWindows(url: string, token: string): Windows {
     global: make("global", Ratelimit.fixedWindow(LIMITS.globalPerDay, "1 d")),
     router: make("router", Ratelimit.fixedWindow(LIMITS.routerGlobalPerDay, "1 d")),
     warm: make("warm", Ratelimit.slidingWindow(LIMITS.perIpPerMinute, "1 m")),
+    voiceMinute: make("voice-min", Ratelimit.slidingWindow(LIMITS.voicePerIpPerMinute, "1 m")),
+    voiceDay: make("voice-day", Ratelimit.slidingWindow(LIMITS.voicePerIpPerDay, "1 d")),
+    voiceGlobal: make("voice-global", Ratelimit.fixedWindow(LIMITS.voiceGlobalPerDay, "1 d")),
   };
 }
 
@@ -101,6 +107,9 @@ function memoryWindows(): Windows {
     global: memoryWindow(LIMITS.globalPerDay, DAY),
     router: memoryWindow(LIMITS.routerGlobalPerDay, DAY),
     warm: memoryWindow(LIMITS.perIpPerMinute, MINUTE),
+    voiceMinute: memoryWindow(LIMITS.voicePerIpPerMinute, MINUTE),
+    voiceDay: memoryWindow(LIMITS.voicePerIpPerDay, DAY),
+    voiceGlobal: memoryWindow(LIMITS.voiceGlobalPerDay, DAY),
   };
 }
 
@@ -206,6 +215,29 @@ export function admitLlmCall(ipKey: string): Promise<RateLimitResult> {
  */
 export function admitRouterCall(): Promise<boolean> {
   return withFallback<boolean>("router", async (w) => (await w.router("all", 1)).success);
+}
+
+/**
+ * Voice transcription (/api/transcribe): per visitor per minute and per day, plus a site-wide
+ * daily cap, in parallel. Separate windows from chat. A rejected request keeps its per-minute
+ * charge (like burst) and gets the day and site-wide charges back.
+ */
+export function admitTranscription(ipKey: string): Promise<RateLimitResult> {
+  return withFallback<RateLimitResult>("voice", async (w) => {
+    const [minute, day, all] = await Promise.all([
+      w.voiceMinute(ipKey, 1),
+      w.voiceDay(ipKey, 1),
+      w.voiceGlobal("all", 1),
+    ]);
+    if (minute.success && day.success && all.success) return { ok: true };
+    await undo([
+      [w.voiceDay, ipKey, 1, day],
+      [w.voiceGlobal, "all", 1, all],
+    ]);
+    if (!minute.success) return { ok: false, scope: "burst", resetAt: minute.reset };
+    if (!day.success) return { ok: false, scope: "ip", resetAt: day.reset };
+    return { ok: false, scope: "global", resetAt: all.reset };
+  });
 }
 
 /** Burst limit for the warm-up endpoint (its own window, so warm-ups never block questions). */
